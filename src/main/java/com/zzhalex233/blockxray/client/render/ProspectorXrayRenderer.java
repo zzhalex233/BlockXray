@@ -516,9 +516,6 @@ public enum ProspectorXrayRenderer {
         visibleGroups.sort(Comparator.comparingDouble((RenderGroup group) -> group.depth).reversed());
 
         if (!visibleGroups.isEmpty()) {
-            if (hasVisibleDepthResolvedOverlays() && renderStencilDepthOverlays(world, partialTicks)) {
-                return;
-            }
             enableBlockVboClientState();
             try {
                 renderLayer(BlockRenderLayer.SOLID);
@@ -917,14 +914,14 @@ public enum ProspectorXrayRenderer {
 
     private void drawBlockVbo(VertexBuffer vbo) {
         vbo.bindBuffer();
-        GL11.glVertexPointer(3, GL11.GL_FLOAT, BLOCK_VERTEX_STRIDE, 0L);
-        GL11.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_COLOR_OFFSET);
+        GlStateManager.glVertexPointer(3, GL11.GL_FLOAT, BLOCK_VERTEX_STRIDE, 0);
+        GlStateManager.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_COLOR_OFFSET);
 
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        GL11.glTexCoordPointer(2, GL11.GL_FLOAT, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_UV_OFFSET);
+        GlStateManager.glTexCoordPointer(2, GL11.GL_FLOAT, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_UV_OFFSET);
 
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.lightmapTexUnit);
-        GL11.glTexCoordPointer(2, GL11.GL_SHORT, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_LIGHTMAP_OFFSET);
+        GlStateManager.glTexCoordPointer(2, GL11.GL_SHORT, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_LIGHTMAP_OFFSET);
 
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
         vbo.drawArrays(GL11.GL_QUADS);
@@ -1007,8 +1004,7 @@ public enum ProspectorXrayRenderer {
         GlStateManager.disableLighting();
         RenderHelper.disableStandardItemLighting();
         GlStateManager.enableCull();
-        GlStateManager.enableDepth();
-        GlStateManager.depthFunc(GL11.GL_GREATER);
+        GlStateManager.disableDepth();
         GlStateManager.disableBlend();
         GlStateManager.enableAlpha();
         GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
