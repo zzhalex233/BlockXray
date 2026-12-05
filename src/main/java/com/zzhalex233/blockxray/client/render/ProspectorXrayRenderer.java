@@ -1,32 +1,31 @@
 package com.zzhalex233.blockxray.client.render;
 
+import com.zzhalex233.blockxray.BlockXray;
 import com.zzhalex233.blockxray.common.item.ItemProspector;
 import com.zzhalex233.blockxray.common.util.BlockTargets;
 import com.zzhalex233.blockxray.common.util.OreDictionaryBlocks;
 import com.zzhalex233.blockxray.common.util.ProspectorMatcher;
 import net.minecraft.block.material.Material;
-import net.minecraft.block.properties.IProperty;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BlockRendererDispatcher;
 import net.minecraft.client.renderer.BufferBuilder;
+import net.minecraft.client.renderer.GLAllocation;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.OpenGlHelper;
-import net.minecraft.client.renderer.RenderHelper;
-import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
 import net.minecraft.client.renderer.block.model.IBakedModel;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.client.renderer.texture.TextureMap;
-import net.minecraft.client.renderer.vertex.VertexBuffer;
+import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
-import net.minecraft.client.shader.Framebuffer;
+import net.minecraft.client.renderer.vertex.VertexBuffer;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.init.Biomes;
 import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.BlockRenderLayer;
 import net.minecraft.util.EnumBlockRenderType;
@@ -47,23 +46,26 @@ import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 import net.minecraftforge.client.ForgeHooksClient;
 import net.minecraftforge.client.MinecraftForgeClient;
 import net.minecraftforge.client.event.RenderWorldLastEvent;
+import net.minecraftforge.client.event.TextureStitchEvent;
+import net.minecraftforge.event.world.WorldEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.relauncher.Side;
 import net.minecraftforge.fml.relauncher.SideOnly;
 import org.lwjgl.opengl.GL11;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.nio.ByteBuffer;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -78,7 +80,7 @@ public enum ProspectorXrayRenderer {
     private static final int MAX_PENDING_SECTION_TASKS = 6;
     private static final int SCAN_RESULT_APPLY_BUDGET = 768;
     private static final int GROUP_SIZE_BITS = 2;
-    private static final int REBUILD_GROUPS_PER_FRAME = 32;
+    private static final long REBUILD_BUDGET_NANOS = 2_000_000L;
     private static final int ACTIVE_RENDER_STEP_BLOCKS = 2;
     private static final double ACTIVE_RENDER_LOOK_DOT = 0.996194698D;
     private static final double ACTIVE_RENDER_CONE_COS = -1.0D;
@@ -88,9 +90,6 @@ public enum ProspectorXrayRenderer {
     private static final int BLOCK_VERTEX_UV_OFFSET = 16;
     private static final int BLOCK_VERTEX_LIGHTMAP_OFFSET = 24;
     private static final int FULL_BRIGHT = 0x00F000F0;
-    private static final float OVERLAY_SHADOW_STRENGTH = 0.12F;
-    private static final float XRAY_DEPTH_OFFSET_FACTOR = 2.0F;
-    private static final float XRAY_DEPTH_OFFSET_UNITS = 4.0F;
     private static final long SNAPSHOT_TIME_BUDGET_NANOS = 1_000_000L;
     private static final long EMPTY_RESCAN_INTERVAL_MILLIS = 1200L;
     private static final long REFRESH_INTERVAL_MILLIS = 5000L;
@@ -117,10 +116,19 @@ public enum ProspectorXrayRenderer {
     private int lastPrunedChunkZ = Integer.MIN_VALUE;
     private int lastPrunedRange = Integer.MIN_VALUE;
     private int lastRange = -1;
-    private int stencilMask = -1;
+    private final OverlayDepthTarget depthTarget = new OverlayDepthTarget();
+    private final OverlayTranslucency transparency = new OverlayTranslucency();
+    private final List<byte[]> translucentMeshes = new ArrayList<>();
+    private final List<RenderGroup> dirtyVisible = new ArrayList<>();
+    private final Set<String> reportedFailures = new HashSet<>();
+    private final BufferBuilder blockScratch = new BufferBuilder(2048);
+    private ByteBuffer layerScratch = GLAllocation.createDirectByteBuffer(65536);
     private World lastWorld;
     private boolean hasSettings;
     private boolean lastBlockProspector;
+    private ItemProspector settingsItem;
+    private NBTTagCompound settingsTag;
+    private Set<String> heldTargets = Collections.emptySet();
     private boolean activeRenderShapeValid;
     private int activeRenderGroupCount;
     private int lastActiveRenderX = Integer.MIN_VALUE;
@@ -153,7 +161,13 @@ public enum ProspectorXrayRenderer {
 
         long now = System.currentTimeMillis();
         ItemProspector prospector = (ItemProspector) stack.getItem();
-        Set<String> selectedOres = prospector.getSelectedTargets(stack);
+        NBTTagCompound tag = stack.getTagCompound();
+        if (settingsItem != prospector || !Objects.equals(settingsTag, tag)) {
+            settingsItem = prospector;
+            settingsTag = tag == null ? null : tag.copy();
+            heldTargets = prospector.getSelectedTargets(stack);
+        }
+        Set<String> selectedOres = heldTargets;
         if (selectedOres.isEmpty()) {
             suspendCachedState(minecraft.player);
             return;
@@ -220,7 +234,9 @@ public enum ProspectorXrayRenderer {
         }
 
         boolean removed = false;
-        if (selectedChanged) {
+        if (modeChanged) {
+            clearRenderedBlocks();
+        } else if (selectedChanged) {
             removed |= oreBlocks.retainSelected(lastSelectedOres, this::removeEntry);
         }
         if (rangeChanged) {
@@ -311,11 +327,6 @@ public enum ProspectorXrayRenderer {
         }
     }
 
-    private boolean addOrUpdateOre(int x, int y, int z, IBlockState state) {
-        Set<String> oreNames = oreMatcher.matchingNames(state, ProspectorMatcher.UNKNOWN_META);
-        return addOrUpdateOre(x, y, z, state, oreNames);
-    }
-
     private boolean addOrUpdateOre(int x, int y, int z, IBlockState state, Set<String> oreNames) {
         if (oreNames.isEmpty()) {
             return removeOre(x, y, z);
@@ -344,24 +355,32 @@ public enum ProspectorXrayRenderer {
         if (oreNames.isEmpty() || !hasVisibleMatchedFace(world, pos, state)) {
             return removeOre(x, y, z);
         }
-        return addOrUpdateOre(x, y, z, state, oreNames);
-    }
-
-    private boolean hasVisibleMatchedFace(World world, BlockPos pos) {
-        return hasVisibleMatchedFace(world, pos, world.getBlockState(pos));
+        boolean changed = addOrUpdateOre(x, y, z, state, oreNames);
+        if (!changed && state.getBlock().hasTileEntity(state)) {
+            TrackedOre tracked = oreBlocks.get(x, y, z);
+            if (tracked.bakedTile != world.getTileEntity(pos)) {
+                markEntryDirty(tracked);
+            }
+        }
+        return changed;
     }
 
     private boolean hasVisibleMatchedFace(World world, BlockPos pos, IBlockState state) {
-        if (!matches(world, pos, state)) {
-            return false;
+        if (!canEnclose(state)) {
+            return true;
         }
         for (EnumFacing face : EnumFacing.values()) {
             BlockPos neighbor = pos.offset(face);
-            if (!matches(world, neighbor, world.getBlockState(neighbor))) {
+            IBlockState adjacent = world.getBlockState(neighbor);
+            if (!canEnclose(adjacent) || !matches(world, neighbor, adjacent)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean canEnclose(IBlockState state) {
+        return state.isFullCube() && state.isOpaqueCube();
     }
 
     private boolean matches(World world, BlockPos pos, IBlockState state) {
@@ -454,454 +473,185 @@ public enum ProspectorXrayRenderer {
         double viewerZ = viewer.lastTickPosZ + (viewer.posZ - viewer.lastTickPosZ) * event.getPartialTicks();
         ICamera camera = new Frustum();
         camera.setPosition(viewerX, viewerY, viewerZ);
-        Vec3d view = viewer.getLook(event.getPartialTicks());
+        if (!OpenGlHelper.framebufferSupported) {
+            if (reportedFailures.add("framebuffer")) {
+                BlockXray.LOGGER.warn("BlockXray rendering requires framebuffer object support.");
+            }
+            return;
+        }
 
         overlayBlockAccess.setWorld(world);
-        rebuildDirtyGroups(minecraft, world);
-        if (renderGroups.isEmpty()) {
-            return;
-        }
-
-        minecraft.getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-        GlStateManager.pushMatrix();
-        GlStateManager.translate(-viewerX, -viewerY, -viewerZ);
-        prepareXRayState();
-        try {
-            renderGroupLists(world, viewerX, viewerY, viewerZ, event.getPartialTicks(), view, camera);
-        } finally {
-            restoreXRayState();
-            GlStateManager.popMatrix();
-        }
-    }
-
-    private void rebuildDirtyGroups(Minecraft minecraft, World world) {
-        minecraft.getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-        Iterator<RenderGroup> iterator = renderGroups.values().iterator();
-        while (iterator.hasNext()) {
-            RenderGroup group = iterator.next();
-            if (group.isEmpty()) {
-                group.delete();
-                iterator.remove();
-            }
-        }
-
-        int rebuilt = rebuildDirtyGroups(minecraft, world, true, 0);
-        if (rebuilt < REBUILD_GROUPS_PER_FRAME) {
-            rebuildDirtyGroups(minecraft, world, false, rebuilt);
-        }
-    }
-
-    private int rebuildDirtyGroups(Minecraft minecraft, World world, boolean urgentOnly, int rebuilt) {
-        for (RenderGroup group : renderGroups.values()) {
-            if (rebuilt >= REBUILD_GROUPS_PER_FRAME) {
-                return rebuilt;
-            }
-            if (!group.active || !group.dirty || urgentOnly != group.urgentDirty) {
-                continue;
-            }
-            group.rebuild(minecraft, world);
-            group.urgentDirty = false;
-            rebuilt++;
-        }
-        return rebuilt;
-    }
-
-    private void renderGroupLists(World world, double viewerX, double viewerY, double viewerZ, float partialTicks, Vec3d view, ICamera camera) {
-        GlStateManager.depthMask(false);
         visibleGroups.clear();
+        dirtyVisible.clear();
         for (RenderGroup group : renderGroups.values()) {
-            if (group.active && !group.dirty && group.hasRenderableGeometry() && camera.isBoundingBoxInFrustum(group.bounds)) {
-                group.updateDepth(viewerX, viewerY, viewerZ, view);
-                group.updateBlockOrder(viewerX, viewerY, viewerZ, view);
-                visibleGroups.add(group);
-            }
-        }
-        visibleGroups.sort(Comparator.comparingDouble((RenderGroup group) -> group.depth).reversed());
-
-        if (!visibleGroups.isEmpty()) {
-            enableBlockVboClientState();
-            try {
-                renderLayer(BlockRenderLayer.SOLID);
-                renderLayer(BlockRenderLayer.CUTOUT_MIPPED);
-                renderLayer(BlockRenderLayer.CUTOUT);
-                renderLayer(BlockRenderLayer.TRANSLUCENT);
-            } finally {
-                disableBlockVboClientState();
-            }
-            renderTileEntityOverlays(world, partialTicks);
-        }
-    }
-
-    private boolean hasVisibleDepthResolvedOverlays() {
-        for (RenderGroup group : visibleGroups) {
-            if (group.requiresDepthResolvedOverlay()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void renderLayer(BlockRenderLayer layer) {
-        if (layer == BlockRenderLayer.TRANSLUCENT) {
-            GlStateManager.enableBlend();
-            GlStateManager.tryBlendFuncSeparate(
-                    GlStateManager.SourceFactor.SRC_ALPHA,
-                    GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA,
-                    GlStateManager.SourceFactor.ONE,
-                    GlStateManager.DestFactor.ZERO);
-        } else {
-            GlStateManager.disableBlend();
-        }
-        for (RenderGroup group : visibleGroups) {
-            group.renderLayer(layer);
-        }
-        if (layer == BlockRenderLayer.TRANSLUCENT) {
-            GlStateManager.disableBlend();
-        }
-    }
-
-    private boolean renderStencilDepthOverlays(World world, float partialTicks) {
-        Minecraft minecraft = Minecraft.getMinecraft();
-        if (!ensureStencilBuffer(minecraft)) {
-            return false;
-        }
-
-        GL11.glEnable(GL11.GL_STENCIL_TEST);
-        GL11.glStencilMask(stencilMask);
-        GL11.glClearStencil(0);
-        GlStateManager.clear(GL11.GL_STENCIL_BUFFER_BIT);
-        try {
-            renderStencilMask();
-            renderOverlayDepthPass(world, partialTicks);
-        } finally {
-            GlStateManager.colorMask(true, true, true, true);
-            GL11.glStencilMask(0xFF);
-            GL11.glDisable(GL11.GL_STENCIL_TEST);
-            minecraft.getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-            prepareXRayState();
-        }
-        return true;
-    }
-
-    private boolean ensureStencilBuffer(Minecraft minecraft) {
-        Framebuffer framebuffer = minecraft.getFramebuffer();
-        if (framebuffer == null || !framebuffer.isStencilEnabled() && !framebuffer.enableStencil()) {
-            return false;
-        }
-        if (stencilMask < 0) {
-            int stencilBit = MinecraftForgeClient.reserveStencilBit();
-            if (stencilBit < 0) {
-                return false;
-            }
-            stencilMask = 1 << stencilBit;
-        }
-        return true;
-    }
-
-    private void renderStencilMask() {
-        GlStateManager.colorMask(false, false, false, false);
-        GlStateManager.depthMask(false);
-        GlStateManager.depthFunc(GL11.GL_GREATER);
-        enableXRayDepthOffset();
-        GL11.glStencilFunc(GL11.GL_ALWAYS, stencilMask, stencilMask);
-        GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_REPLACE);
-
-        enableBlockVboClientState();
-        try {
-            renderLayer(BlockRenderLayer.SOLID);
-            renderLayer(BlockRenderLayer.CUTOUT_MIPPED);
-            renderLayer(BlockRenderLayer.CUTOUT);
-            renderLayer(BlockRenderLayer.TRANSLUCENT);
-        } finally {
-            disableBlockVboClientState();
-        }
-
-        renderTileEntityStencilMasks();
-    }
-
-    private void renderOverlayDepthPass(World world, float partialTicks) {
-        GlStateManager.colorMask(true, true, true, true);
-        GlStateManager.depthMask(true);
-        GlStateManager.clearDepth(1.0D);
-        GlStateManager.clear(GL11.GL_DEPTH_BUFFER_BIT);
-        GlStateManager.depthFunc(GL11.GL_LEQUAL);
-        enableXRayDepthOffset();
-        GL11.glStencilMask(0x00);
-        GL11.glStencilFunc(GL11.GL_EQUAL, stencilMask, stencilMask);
-        GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_KEEP);
-
-        enableBlockVboClientState();
-        try {
-            renderDepthLayer(BlockRenderLayer.SOLID, true);
-            renderDepthLayer(BlockRenderLayer.CUTOUT_MIPPED, true);
-            renderDepthLayer(BlockRenderLayer.CUTOUT, true);
-            renderDepthLayer(BlockRenderLayer.TRANSLUCENT, false);
-        } finally {
-            disableBlockVboClientState();
-        }
-
-        renderTileEntityDepthOverlays(world, partialTicks);
-    }
-
-    private void renderDepthLayer(BlockRenderLayer layer, boolean writeDepth) {
-        GlStateManager.depthMask(writeDepth);
-        if (layer == BlockRenderLayer.TRANSLUCENT) {
-            GlStateManager.enableBlend();
-            GlStateManager.tryBlendFuncSeparate(
-                    GlStateManager.SourceFactor.SRC_ALPHA,
-                    GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA,
-                    GlStateManager.SourceFactor.ONE,
-                    GlStateManager.DestFactor.ZERO);
-        } else {
-            GlStateManager.disableBlend();
-        }
-        for (RenderGroup group : visibleGroups) {
-            group.renderLayer(layer);
-        }
-        if (layer == BlockRenderLayer.TRANSLUCENT) {
-            GlStateManager.disableBlend();
-        }
-        GlStateManager.depthMask(true);
-    }
-
-    private int compileOreBlockGeometry(Minecraft minecraft, World world, Collection<TrackedOre> ores, EnumMap<BlockRenderLayer, VertexBuffer> buffers) {
-        int rendered = 0;
-        for (TrackedOre ore : ores) {
-            IBlockState current = world.getBlockState(ore.pos);
-            Set<String> oreNames = matchingNames(world, ore.pos, current);
-            if (oreNames.isEmpty() || !hasVisibleMatchedFace(world, ore.pos, current)) {
-                ore.pendingRemoval = true;
+            if (!group.active || !camera.isBoundingBoxInFrustum(group.bounds)) {
                 continue;
             }
-            if (!current.equals(ore.state) || !oreNames.equals(ore.oreNames)) {
-                ore.update(current, oreNames);
-                markNeighborGroupsDirty(ore.x, ore.y, ore.z);
-            }
-
-            IBakedModel model = minecraft.getBlockRendererDispatcher().getModelForState(current);
-            if (usesTileEntityRenderer(world, ore.pos, current, model)) {
-                if (world.getTileEntity(ore.pos) != null) {
-                    rendered++;
-                }
-                continue;
-            }
-            if (model == null) {
-                continue;
-            }
-
-            rendered++;
-        }
-
-        if (rendered > 0) {
-            buildLayerBuffers(minecraft.getBlockRendererDispatcher(), ores, buffers);
-        }
-        return rendered;
-    }
-
-    private static boolean usesTileEntityRenderer(IBlockState state, IBakedModel model) {
-        return state.getRenderType() == EnumBlockRenderType.ENTITYBLOCK_ANIMATED
-                || model != null && model.isBuiltInRenderer();
-    }
-
-    private boolean usesTileEntityRenderer(World world, BlockPos pos, IBlockState state, IBakedModel model) {
-        if (usesTileEntityRenderer(state, model)) {
-            return true;
-        }
-        return hasTileEntityRenderer(world, pos)
-                && (state.getRenderType() == EnumBlockRenderType.INVISIBLE
-                || model != null && state.getRenderType() == EnumBlockRenderType.MODEL && isEmptyBakedModel(state, model));
-    }
-
-    private static boolean hasTileEntityRenderer(World world, BlockPos pos) {
-        if (world == null) {
-            return false;
-        }
-        try {
-            TileEntity tileEntity = world.getTileEntity(pos);
-            return tileEntity != null && TileEntityRendererDispatcher.instance.getRenderer(tileEntity) != null;
-        } catch (RuntimeException | LinkageError ignored) {
-            return false;
-        }
-    }
-
-    private boolean requiresDepthResolvedOverlay(IBlockState state, IBakedModel model, BlockPos pos) {
-        if (usesTileEntityRenderer(state, model)) {
-            return true;
-        }
-        IBlockState renderState = actualRenderState(state, pos);
-        IBlockState modelState = modelRenderState(model, state, renderState, pos);
-        return renderState.getRenderType() != EnumBlockRenderType.MODEL
-                || !renderState.isFullCube()
-                || !renderState.isOpaqueCube()
-                || rendersOutsideSolidLayer(renderState)
-                || hasComplexBakedGeometry(modelState, model);
-    }
-
-    private static boolean rendersOutsideSolidLayer(IBlockState state) {
-        return state.getBlock().canRenderInLayer(state, BlockRenderLayer.CUTOUT_MIPPED)
-                || state.getBlock().canRenderInLayer(state, BlockRenderLayer.CUTOUT)
-                || state.getBlock().canRenderInLayer(state, BlockRenderLayer.TRANSLUCENT);
-    }
-
-    private static boolean hasComplexBakedGeometry(IBlockState state, IBakedModel model) {
-        if (model == null || model.isBuiltInRenderer()) {
-            return false;
-        }
-        if (quadCount(model, state, null) > 0) {
-            return true;
-        }
-        for (EnumFacing facing : EnumFacing.values()) {
-            if (quadCount(model, state, facing) != 1) {
-                return true;
+            visibleGroups.add(group);
+            if (group.dirty) {
+                double dx = (group.bounds.minX + group.bounds.maxX) * 0.5 - viewerX;
+                double dy = (group.bounds.minY + group.bounds.maxY) * 0.5 - viewerY;
+                double dz = (group.bounds.minZ + group.bounds.maxZ) * 0.5 - viewerZ;
+                group.distanceSq = dx * dx + dy * dy + dz * dz;
+                dirtyVisible.add(group);
             }
         }
-        return false;
-    }
-
-    private static boolean isEmptyBakedModel(IBlockState state, IBakedModel model) {
-        return model != null && !model.isBuiltInRenderer() && !hasAnyQuad(model, state);
-    }
-
-    private static int quadCount(IBakedModel model, IBlockState state, EnumFacing facing) {
-        try {
-            return model.getQuads(state, facing, 0L).size();
-        } catch (RuntimeException ignored) {
-            return 2;
-        }
-    }
-
-    private static boolean hasAnyQuad(IBakedModel model, IBlockState state) {
-        if (quadCount(model, state, null) > 0) {
-            return true;
-        }
-        for (EnumFacing facing : EnumFacing.values()) {
-            if (quadCount(model, state, facing) > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void buildLayerBuffers(BlockRendererDispatcher dispatcher, Collection<TrackedOre> ores, EnumMap<BlockRenderLayer, VertexBuffer> buffers) {
-        for (BlockRenderLayer layer : BlockRenderLayer.values()) {
-            VertexBuffer vbo = buildLayerBuffer(dispatcher, ores, layer);
-            if (vbo != null) {
-                buffers.put(layer, vbo);
-            }
-        }
-    }
-
-    private VertexBuffer buildLayerBuffer(BlockRendererDispatcher dispatcher, Collection<TrackedOre> ores, BlockRenderLayer layer) {
-        BufferBuilder buffer = new BufferBuilder(1 << 16);
-        buffer.begin(GL11.GL_QUADS, DefaultVertexFormats.BLOCK);
-        try {
-            ForgeHooksClient.setRenderLayer(layer);
-            for (TrackedOre ore : ores) {
-                IBakedModel model = dispatcher.getModelForState(ore.state);
-                if (ore.pendingRemoval || usesTileEntityRenderer(overlayBlockAccess.world, ore.pos, ore.state, model)) {
-                    continue;
-                }
-
-                IBlockState renderState = actualRenderState(ore.state, ore.pos);
-                IBlockState modelState = modelRenderState(model, ore.state, renderState, ore.pos);
-                if (!modelState.getBlock().canRenderInLayer(modelState, layer)) {
-                    continue;
-                }
-
-                try {
-                    renderOverlayModel(dispatcher, model, renderState, modelState, ore.pos, buffer);
-                } catch (RuntimeException ignored) {
-                    // Broken mod models should not poison the whole overlay cache.
+        if (!dirtyVisible.isEmpty()) {
+            dirtyVisible.sort(Comparator.comparing((RenderGroup g) -> !g.urgentDirty)
+                    .thenComparingDouble(g -> g.distanceSq));
+            long deadline = System.nanoTime() + REBUILD_BUDGET_NANOS;
+            for (RenderGroup group : dirtyVisible) {
+                group.rebuild(minecraft, world);
+                if (System.nanoTime() >= deadline) {
+                    break;
                 }
             }
-        } finally {
-            ForgeHooksClient.setRenderLayer(null);
         }
-
-        if (buffer.getVertexCount() <= 0) {
-            return null;
-        }
-
-        buffer.finishDrawing();
-        ByteBuffer vertexData = buffer.getByteBuffer();
-        strengthenOverlayShading(vertexData, buffer.getVertexCount());
-        VertexBuffer vbo = new VertexBuffer(DefaultVertexFormats.BLOCK);
-        vbo.bufferData(vertexData);
-        return vbo;
-    }
-
-    private static void strengthenOverlayShading(ByteBuffer vertexData, int vertexCount) {
-        for (int vertex = 0; vertex < vertexCount; vertex++) {
-            int colorOffset = vertex * BLOCK_VERTEX_STRIDE + BLOCK_VERTEX_COLOR_OFFSET;
-            for (int channel = 0; channel < 3; channel++) {
-                int color = vertexData.get(colorOffset + channel) & 0xFF;
-                int shadowed = Math.round(color - (255.0F - color) * OVERLAY_SHADOW_STRENGTH);
-                vertexData.put(colorOffset + channel, (byte) MathHelper.clamp(shadowed, 0, 255));
-            }
-        }
-    }
-
-    private void renderOverlayModel(BlockRendererDispatcher dispatcher, IBakedModel model, IBlockState renderState, IBlockState modelState, BlockPos pos, BufferBuilder buffer) {
-        if (modelState != renderState && modelState.getRenderType() == EnumBlockRenderType.MODEL && model != null) {
-            dispatcher.getBlockModelRenderer().renderModel(overlayBlockAccess, model, modelState, pos, buffer, false, MathHelper.getPositionRandom(pos));
+        visibleGroups.removeIf(group -> !group.hasGeometry());
+        if (visibleGroups.isEmpty()) {
             return;
         }
-        dispatcher.renderBlock(renderState, pos, overlayBlockAccess, buffer);
-    }
 
-    private IBlockState modelRenderState(IBakedModel model, IBlockState state, IBlockState renderState, BlockPos pos) {
-        if (model == null || model.isBuiltInRenderer() || hasAnyQuad(model, renderState)) {
-            return renderState;
-        }
-        IBlockState extendedState = extendedRenderState(state, pos);
-        return extendedState != renderState && hasAnyQuad(model, extendedState) ? extendedState : renderState;
-    }
-
-    private IBlockState actualRenderState(IBlockState state, BlockPos pos) {
-        try {
-            return copySharedProperties(state, state.getActualState(overlayBlockAccess, pos));
-        } catch (RuntimeException ignored) {
-            return state;
-        }
-    }
-
-    private IBlockState extendedRenderState(IBlockState state, BlockPos pos) {
-        if (overlayBlockAccess.world == null) {
-            return state;
-        }
-        try {
-            World world = overlayBlockAccess.world;
-            return copySharedProperties(state, state.getBlock().getExtendedState(state.getActualState(world, pos), world, pos));
-        } catch (RuntimeException ignored) {
-            return state;
-        }
-    }
-
-    @SuppressWarnings({"rawtypes", "unchecked"})
-    private static IBlockState copySharedProperties(IBlockState raw, IBlockState actual) {
-        IBlockState result = actual;
-        for (IProperty rawProperty : raw.getPropertyKeys()) {
-            IProperty actualProperty = propertyByName(actual, rawProperty.getName());
-            if (actualProperty == null) {
-                continue;
-            }
+        float brightnessX = OpenGlHelper.lastBrightnessX;
+        float brightnessY = OpenGlHelper.lastBrightnessY;
+        int previousPass = MinecraftForgeClient.getRenderPass();
+        try (OverlayRenderState ignored = new OverlayRenderState()) {
+            GlStateManager.setActiveTexture(OpenGlHelper.defaultTexUnit);
+            depthTarget.begin(minecraft.getFramebuffer());
+            GlStateManager.pushMatrix();
             try {
-                Comparable value = raw.getValue(rawProperty);
-                result = result.withProperty(actualProperty, value);
-            } catch (RuntimeException ignored) {
-                // Some actual-state properties expose the same name but a different value domain.
+                GlStateManager.translate(-viewerX, -viewerY, -viewerZ);
+                GlStateManager.disableFog();
+                prepareMaterial(false);
+                bindAtlas(minecraft);
+                enableBlockVboClientState();
+                try {
+                    for (RenderGroup group : visibleGroups) {
+                        for (VertexBuffer vbo : group.buffers.values()) {
+                            drawBlockVbo(vbo);
+                        }
+                    }
+                } finally {
+                    disableBlockVboClientState();
+                }
+
+                renderTiles(world, event.getPartialTicks(), 0);
+                translucentMeshes.clear();
+                for (RenderGroup group : visibleGroups) {
+                    if (group.translucent != null) {
+                        translucentMeshes.add(group.translucent);
+                    }
+                }
+                VertexBuffer translucent = transparency.prepare(translucentMeshes);
+                if (translucent != null) {
+                    prepareMaterial(true);
+                    bindAtlas(minecraft);
+                    enableBlockVboClientState();
+                    try {
+                        bindBlockVbo(translucent);
+                        transparency.draw();
+                    } finally {
+                        translucent.unbindBuffer();
+                        disableBlockVboClientState();
+                    }
+                }
+                renderTiles(world, event.getPartialTicks(), 1);
+            } finally {
+                ForgeHooksClient.setRenderPass(previousPass);
+                OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, brightnessX, brightnessY);
+                GlStateManager.popMatrix();
+                depthTarget.finish();
             }
         }
-        return result;
     }
 
-    private static IProperty<?> propertyByName(IBlockState state, String name) {
-        for (IProperty<?> property : state.getPropertyKeys()) {
-            if (property.getName().equals(name)) {
-                return property;
+    private static void bindAtlas(Minecraft minecraft) {
+        GlStateManager.setActiveTexture(OpenGlHelper.defaultTexUnit);
+        minecraft.getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
+    }
+
+    private static void prepareMaterial(boolean translucent) {
+        GlStateManager.enableDepth();
+        GlStateManager.depthFunc(GL11.GL_LEQUAL);
+        GlStateManager.depthMask(!translucent);
+        GlStateManager.enableCull();
+        GlStateManager.enableAlpha();
+        GlStateManager.alphaFunc(GL11.GL_GREATER, translucent ? 0.0F : 0.1F);
+        GlStateManager.setActiveTexture(OpenGlHelper.defaultTexUnit);
+        GlStateManager.enableTexture2D();
+        GlStateManager.disableLighting();
+        GlStateManager.color(1, 1, 1, 1);
+        if (translucent) {
+            GlStateManager.enableBlend();
+            GlStateManager.tryBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
+                    GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            GlStateManager.disableBlend();
+        }
+    }
+
+    private void renderTiles(World world, float partialTicks, int pass) {
+        ForgeHooksClient.setRenderPass(pass);
+        for (RenderGroup group : visibleGroups) {
+            for (BlockPos pos : group.tiles) {
+                TileEntity tile = world.getTileEntity(pos);
+                if (tile == null || tile.isInvalid() || !tile.shouldRenderInPass(pass)) {
+                    continue;
+                }
+                prepareMaterial(pass != 0);
+                OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 240, 240);
+                GlStateManager.pushMatrix();
+                try {
+                    TileEntityRendererDispatcher.instance.render(tile, pos.getX(), pos.getY(), pos.getZ(), partialTicks, -1, 1.0F);
+                } catch (RuntimeException failure) {
+                    reportFailure("TESR", world.getBlockState(pos), pos, failure);
+                } finally {
+                    GlStateManager.popMatrix();
+                }
             }
         }
-        return null;
+    }
+
+    private void reportFailure(String stage, IBlockState state, BlockPos pos, RuntimeException failure) {
+        String key = stage + " " + state.getBlock().getRegistryName();
+        if (reportedFailures.add(key)) {
+            BlockXray.LOGGER.warn("Overlay failed for {} at {}", key, pos, failure);
+        }
+    }
+
+    // Model state (connections, multipart properties, tile data) sees the real world.
+    // Face culling and AO see the selected blocks, allowing buried surfaces to draw.
+    private void appendBlock(BlockRendererDispatcher dispatcher, World world, TrackedOre ore) {
+        IBlockState state = ore.state;
+        blockScratch.begin(GL11.GL_QUADS, DefaultVertexFormats.BLOCK);
+        try {
+            if (state.getRenderType() == EnumBlockRenderType.MODEL) {
+                IBlockState actual = state.getActualState(world, ore.pos);
+                IBakedModel model = dispatcher.getModelForState(actual);
+                IBlockState extended = actual.getBlock().getExtendedState(actual, world, ore.pos);
+                dispatcher.getBlockModelRenderer().renderModel(overlayBlockAccess, model, extended, ore.pos,
+                        blockScratch, true, MathHelper.getPositionRandom(ore.pos));
+            } else {
+                dispatcher.renderBlock(state, ore.pos, overlayBlockAccess, blockScratch);
+            }
+        } catch (RuntimeException failure) {
+            reportFailure("mesh", state, ore.pos, failure);
+            return;
+        } finally {
+            blockScratch.finishDrawing();
+        }
+        if (blockScratch.getVertexCount() == 0 || blockScratch.getVertexCount() % 4 != 0) {
+            return;
+        }
+        ByteBuffer vertices = blockScratch.getByteBuffer();
+        if (layerScratch.remaining() < vertices.remaining()) {
+            ByteBuffer larger = GLAllocation.createDirectByteBuffer(Math.max(layerScratch.capacity() * 2,
+                    layerScratch.position() + vertices.remaining()));
+            layerScratch.flip();
+            larger.put(layerScratch);
+            layerScratch = larger;
+        }
+        layerScratch.put(vertices);
     }
 
     private void enableBlockVboClientState() {
@@ -929,6 +679,12 @@ public enum ProspectorXrayRenderer {
     }
 
     private void drawBlockVbo(VertexBuffer vbo) {
+        bindBlockVbo(vbo);
+        vbo.drawArrays(GL11.GL_QUADS);
+        vbo.unbindBuffer();
+    }
+
+    private void bindBlockVbo(VertexBuffer vbo) {
         vbo.bindBuffer();
         GlStateManager.glVertexPointer(3, GL11.GL_FLOAT, BLOCK_VERTEX_STRIDE, 0);
         GlStateManager.glColorPointer(4, GL11.GL_UNSIGNED_BYTE, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_COLOR_OFFSET);
@@ -940,149 +696,6 @@ public enum ProspectorXrayRenderer {
         GlStateManager.glTexCoordPointer(2, GL11.GL_SHORT, BLOCK_VERTEX_STRIDE, BLOCK_VERTEX_LIGHTMAP_OFFSET);
 
         OpenGlHelper.setClientActiveTexture(OpenGlHelper.defaultTexUnit);
-        vbo.drawArrays(GL11.GL_QUADS);
-        vbo.unbindBuffer();
-    }
-
-    private void renderTileEntityOverlays(World world, float partialTicks) {
-        RenderHelper.disableStandardItemLighting();
-        float lastBrightnessX = OpenGlHelper.lastBrightnessX;
-        float lastBrightnessY = OpenGlHelper.lastBrightnessY;
-        OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 240.0F, 240.0F);
-        try {
-            for (RenderGroup group : visibleGroups) {
-                group.renderTileEntities(world, partialTicks, false);
-            }
-        } finally {
-            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, lastBrightnessX, lastBrightnessY);
-        }
-        Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-        prepareXRayState();
-    }
-
-    private void renderTileEntityStencilMasks() {
-        GlStateManager.disableTexture2D();
-        GlStateManager.disableBlend();
-        GlStateManager.disableCull();
-        GlStateManager.depthMask(false);
-        GlStateManager.depthFunc(GL11.GL_GREATER);
-
-        Tessellator tessellator = Tessellator.getInstance();
-        BufferBuilder buffer = tessellator.getBuffer();
-        buffer.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION_COLOR);
-        boolean rendered = false;
-        for (RenderGroup group : visibleGroups) {
-            rendered |= group.renderTileEntityMasks(buffer);
-        }
-        if (rendered) {
-            tessellator.draw();
-        } else {
-            buffer.finishDrawing();
-        }
-        GlStateManager.enableCull();
-        GlStateManager.enableTexture2D();
-    }
-
-    private void renderTileEntityDepthOverlays(World world, float partialTicks) {
-        RenderHelper.disableStandardItemLighting();
-        float lastBrightnessX = OpenGlHelper.lastBrightnessX;
-        float lastBrightnessY = OpenGlHelper.lastBrightnessY;
-        OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, 240.0F, 240.0F);
-        try {
-            for (RenderGroup group : visibleGroups) {
-                group.renderTileEntities(world, partialTicks, true);
-            }
-        } finally {
-            OpenGlHelper.setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, lastBrightnessX, lastBrightnessY);
-        }
-        Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-    }
-
-    private void prepareTileEntityDepthState() {
-        GL11.glStencilMask(0x00);
-        GL11.glStencilFunc(GL11.GL_EQUAL, stencilMask, stencilMask);
-        GL11.glStencilOp(GL11.GL_KEEP, GL11.GL_KEEP, GL11.GL_KEEP);
-        GlStateManager.colorMask(true, true, true, true);
-        GlStateManager.enableTexture2D();
-        GlStateManager.enableDepth();
-        GlStateManager.depthFunc(GL11.GL_LEQUAL);
-        GlStateManager.depthMask(true);
-        enableXRayDepthOffset();
-        GlStateManager.enableAlpha();
-        GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
-        GlStateManager.disableBlend();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-    }
-
-    private static void prepareXRayState() {
-        OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
-        GlStateManager.enableTexture2D();
-        GlStateManager.disableLighting();
-        RenderHelper.disableStandardItemLighting();
-        GlStateManager.enableCull();
-        GlStateManager.disableDepth();
-        GlStateManager.disableBlend();
-        GlStateManager.enableAlpha();
-        GlStateManager.alphaFunc(GL11.GL_GREATER, 0.1F);
-        GlStateManager.depthMask(false);
-        enableXRayDepthOffset();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-    }
-
-    private static void restoreXRayState() {
-        OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
-        disableXRayDepthOffset();
-        GlStateManager.depthMask(true);
-        GlStateManager.depthFunc(GL11.GL_LEQUAL);
-        GlStateManager.disableBlend();
-        GlStateManager.disableAlpha();
-        GlStateManager.enableDepth();
-        GlStateManager.enableCull();
-        GlStateManager.enableLighting();
-        GlStateManager.enableTexture2D();
-        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
-        GL11.glLineWidth(1.0F);
-    }
-
-    private static void enableXRayDepthOffset() {
-        GlStateManager.doPolygonOffset(XRAY_DEPTH_OFFSET_FACTOR, XRAY_DEPTH_OFFSET_UNITS);
-        GlStateManager.enablePolygonOffset();
-    }
-
-    private static void disableXRayDepthOffset() {
-        GlStateManager.disablePolygonOffset();
-        GlStateManager.doPolygonOffset(0.0F, 0.0F);
-    }
-
-    private static void putFilledBox(BufferBuilder buffer, AxisAlignedBB box) {
-        double minX = box.minX;
-        double minY = box.minY;
-        double minZ = box.minZ;
-        double maxX = box.maxX;
-        double maxY = box.maxY;
-        double maxZ = box.maxZ;
-
-        quad(buffer, minX, minY, minZ, minX, maxY, minZ, maxX, maxY, minZ, maxX, minY, minZ);
-        quad(buffer, maxX, minY, maxZ, maxX, maxY, maxZ, minX, maxY, maxZ, minX, minY, maxZ);
-        quad(buffer, minX, minY, maxZ, minX, maxY, maxZ, minX, maxY, minZ, minX, minY, minZ);
-        quad(buffer, maxX, minY, minZ, maxX, maxY, minZ, maxX, maxY, maxZ, maxX, minY, maxZ);
-        quad(buffer, minX, maxY, minZ, minX, maxY, maxZ, maxX, maxY, maxZ, maxX, maxY, minZ);
-        quad(buffer, minX, minY, maxZ, minX, minY, minZ, maxX, minY, minZ, maxX, minY, maxZ);
-    }
-
-    private static void quad(BufferBuilder buffer,
-                             double x1, double y1, double z1,
-                             double x2, double y2, double z2,
-                             double x3, double y3, double z3,
-                             double x4, double y4, double z4) {
-        vertex(buffer, x1, y1, z1);
-        vertex(buffer, x2, y2, z2);
-        vertex(buffer, x3, y3, z3);
-        vertex(buffer, x4, y4, z4);
-    }
-
-    private static void vertex(BufferBuilder buffer, double x, double y, double z) {
-        buffer.pos(x, y, z).color(1.0F, 1.0F, 1.0F, 1.0F).endVertex();
     }
 
     private RenderGroup groupFor(int x, int y, int z) {
@@ -1108,20 +721,16 @@ public enum ProspectorXrayRenderer {
     }
 
     private void markNeighborGroupsDirty(int x, int y, int z) {
-        markPositionDirty(x, y, z);
-        for (EnumFacing face : EnumFacing.values()) {
-            markPositionDirty(x + face.getXOffset(), y + face.getYOffset(), z + face.getZOffset());
-        }
-    }
-
-    private void markPositionDirty(int x, int y, int z) {
-        RenderGroup group = renderGroups.get(groupKey(x, y, z));
-        if (group != null) {
-            group.dirty = true;
-        }
-        TrackedOre ore = oreBlocks.get(x, y, z);
-        if (ore != null) {
-            markEntryDirty(ore);
+        // Vertex AO samples the full one-block neighborhood, including group corners.
+        for (int gx = (x - 1) >> GROUP_SIZE_BITS; gx <= (x + 1) >> GROUP_SIZE_BITS; gx++) {
+            for (int gy = (y - 1) >> GROUP_SIZE_BITS; gy <= (y + 1) >> GROUP_SIZE_BITS; gy++) {
+                for (int gz = (z - 1) >> GROUP_SIZE_BITS; gz <= (z + 1) >> GROUP_SIZE_BITS; gz++) {
+                    RenderGroup group = renderGroups.get(groupKey(gx << GROUP_SIZE_BITS, gy << GROUP_SIZE_BITS, gz << GROUP_SIZE_BITS));
+                    if (group != null) {
+                        group.dirty = true;
+                    }
+                }
+            }
         }
     }
 
@@ -1130,14 +739,6 @@ public enum ProspectorXrayRenderer {
         if (group != null) {
             group.dirty = true;
             group.urgentDirty = true;
-        }
-        TrackedOre ore = oreBlocks.get(x, y, z);
-        if (ore != null) {
-            group = renderGroups.get(groupKey(ore.x, ore.y, ore.z));
-            if (group != null) {
-                group.dirty = true;
-                group.urgentDirty = true;
-            }
         }
     }
 
@@ -1298,6 +899,9 @@ public enum ProspectorXrayRenderer {
             return;
         }
         clearRenderedBlocks();
+        settingsItem = null;
+        settingsTag = null;
+        heldTargets = Collections.emptySet();
         lastSelectedOres.clear();
         oreMatcher = OreDictionaryBlocks.matcher(lastSelectedOres);
         scanJob = null;
@@ -1333,12 +937,29 @@ public enum ProspectorXrayRenderer {
             group.delete();
         }
         renderGroups.clear();
+        transparency.release();
+        depthTarget.release();
+        translucentMeshes.clear();
+        dirtyVisible.clear();
         visibleGroups.clear();
         activeRenderGroupCount = 0;
         activeRenderShapeValid = false;
         lastPrunedChunkX = Integer.MIN_VALUE;
         lastPrunedChunkZ = Integer.MIN_VALUE;
         lastPrunedRange = Integer.MIN_VALUE;
+    }
+
+    @SubscribeEvent
+    public void onWorldUnload(WorldEvent.Unload event) {
+        if (event.getWorld().isRemote && event.getWorld() == lastWorld) {
+            clearCache();
+        }
+    }
+
+    @SubscribeEvent
+    public void onAtlasReload(TextureStitchEvent.Post event) {
+        clearActiveState();
+        reportedFailures.clear();
     }
 
     private void clearCache() {
@@ -1569,12 +1190,17 @@ public enum ProspectorXrayRenderer {
         }
 
         private boolean hasVisibleFace(ProspectorMatcher matcher, int x, int y, int z) {
-            return !matcher.matches(state(x - 1, y, z), meta(x - 1, y, z))
-                    || !matcher.matches(state(x + 1, y, z), meta(x + 1, y, z))
-                    || !matcher.matches(state(x, y - 1, z), meta(x, y - 1, z))
-                    || !matcher.matches(state(x, y + 1, z), meta(x, y + 1, z))
-                    || !matcher.matches(state(x, y, z - 1), meta(x, y, z - 1))
-                    || !matcher.matches(state(x, y, z + 1), meta(x, y, z + 1));
+            if (!canEnclose(state(x, y, z))) {
+                return true;
+            }
+            return !enclosedBy(matcher, x - 1, y, z) || !enclosedBy(matcher, x + 1, y, z)
+                    || !enclosedBy(matcher, x, y - 1, z) || !enclosedBy(matcher, x, y + 1, z)
+                    || !enclosedBy(matcher, x, y, z - 1) || !enclosedBy(matcher, x, y, z + 1);
+        }
+
+        private boolean enclosedBy(ProspectorMatcher matcher, int x, int y, int z) {
+            IBlockState neighbor = state(x, y, z);
+            return canEnclose(neighbor) && matcher.matches(neighbor, meta(x, y, z));
         }
 
         private IBlockState state(int x, int y, int z) {
@@ -1632,8 +1258,7 @@ public enum ProspectorXrayRenderer {
 
         @Override
         public TileEntity getTileEntity(BlockPos pos) {
-            TrackedOre ore = oreBlocks.get(pos.getX(), pos.getY(), pos.getZ());
-            return ore == null || ore.pendingRemoval || world == null ? null : world.getTileEntity(pos);
+            return world == null ? null : world.getTileEntity(pos);
         }
 
         @Override
@@ -1644,7 +1269,17 @@ public enum ProspectorXrayRenderer {
         @Override
         public IBlockState getBlockState(BlockPos pos) {
             TrackedOre ore = oreBlocks.get(pos.getX(), pos.getY(), pos.getZ());
-            return ore == null || ore.pendingRemoval ? Blocks.AIR.getDefaultState() : ore.state;
+            if (ore != null) {
+                return ore.state;
+            }
+            // Interior targets are omitted from the mesh list but still occlude adjacent faces.
+            if (world != null && !isOutsideLastRange(pos.getX(), pos.getY(), pos.getZ()) && world.isBlockLoaded(pos, false)) {
+                IBlockState state = world.getBlockState(pos);
+                if (matches(world, pos, state)) {
+                    return state;
+                }
+            }
+            return Blocks.AIR.getDefaultState();
         }
 
         @Override
@@ -1677,17 +1312,13 @@ public enum ProspectorXrayRenderer {
     private final class RenderGroup {
         private final long key;
         private final List<TrackedOre> ores = new ArrayList<>();
-        private final List<TrackedOre> renderOrder = new ArrayList<>();
-        private final Map<TrackedOre, EnumMap<BlockRenderLayer, VertexBuffer>> blockBuffers = new HashMap<>();
-        private AxisAlignedBB bounds = new AxisAlignedBB(0.0D, 0.0D, 0.0D, 0.0D, 0.0D, 0.0D);
-        private double centerX;
-        private double centerY;
-        private double centerZ;
-        private double depth;
-        private int renderedCount;
+        private final EnumMap<BlockRenderLayer, VertexBuffer> buffers = new EnumMap<>(BlockRenderLayer.class);
+        private final List<BlockPos> tiles = new ArrayList<>();
+        private AxisAlignedBB bounds;
+        private byte[] translucent;
+        private double distanceSq;
         private long activeGeneration;
         private boolean active;
-        private boolean depthResolvedOverlay;
         private boolean urgentDirty;
         private boolean dirty = true;
 
@@ -1697,13 +1328,14 @@ public enum ProspectorXrayRenderer {
 
         private void add(TrackedOre ore) {
             ores.add(ore);
-            updateCenter();
+            bounds = bounds == null ? ore.bounds : bounds.union(ore.bounds);
             dirty = true;
         }
 
         private void remove(TrackedOre ore) {
             ores.remove(ore);
-            updateCenter();
+            // In particular, a removed selection must disappear before the next budgeted rebuild.
+            delete();
             dirty = true;
         }
 
@@ -1712,207 +1344,99 @@ public enum ProspectorXrayRenderer {
         }
 
         private void rebuild(Minecraft minecraft, World world) {
-            deleteBuffers();
-            renderedCount = 0;
-            for (TrackedOre ore : ores) {
-                EnumMap<BlockRenderLayer, VertexBuffer> buffers = new EnumMap<>(BlockRenderLayer.class);
-                renderedCount += compileOreBlockGeometry(minecraft, world, Collections.singleton(ore), buffers);
-                if (!buffers.isEmpty()) {
-                    blockBuffers.put(ore, buffers);
+            delete();
+            dirty = false;
+            urgentDirty = false;
+            bounds = null;
+            Iterator<TrackedOre> entries = ores.iterator();
+            while (entries.hasNext()) {
+                TrackedOre ore = entries.next();
+                IBlockState state = world.isBlockLoaded(ore.pos, false) ? world.getBlockState(ore.pos) : Blocks.AIR.getDefaultState();
+                Set<String> names = matchingNames(world, ore.pos, state);
+                if (names.isEmpty() || !hasVisibleMatchedFace(world, ore.pos, state)) {
+                    entries.remove();
+                    oreBlocks.remove(ore.x, ore.y, ore.z);
+                    markNeighborGroupsDirty(ore.x, ore.y, ore.z);
+                    continue;
+                }
+                if (!state.equals(ore.state) || !names.equals(ore.oreNames)) {
+                    ore.update(state, names);
+                    markNeighborGroupsDirty(ore.x, ore.y, ore.z);
+                }
+                bounds = bounds == null ? ore.bounds : bounds.union(ore.bounds);
+                ore.bakedTile = null;
+                if (!ore.state.getBlock().hasTileEntity(ore.state)) {
+                    continue;
+                }
+                TileEntity tile = world.getTileEntity(ore.pos);
+                ore.bakedTile = tile;
+                if (tile != null && TileEntityRendererDispatcher.instance.getRenderer(tile) != null) {
+                    tiles.add(ore.pos);
+                    bounds = bounds.union(tile.getRenderBoundingBox());
                 }
             }
-            depthResolvedOverlay = findDepthResolvedOverlay(minecraft);
-            dirty = false;
-            removePending();
-        }
 
-        private void updateCenter() {
             if (ores.isEmpty()) {
+                renderGroups.remove(key);
+                if (active) {
+                    activeRenderGroupCount--;
+                }
                 return;
             }
 
-            long x = 0L;
-            long y = 0L;
-            long z = 0L;
-            bounds = null;
-            for (TrackedOre ore : ores) {
-                x += ore.x;
-                y += ore.y;
-                z += ore.z;
-                bounds = bounds == null ? ore.bounds : bounds.union(ore.bounds);
-            }
-            double count = ores.size();
-            centerX = x / count + 0.5D;
-            centerY = y / count + 0.5D;
-            centerZ = z / count + 0.5D;
-        }
-
-        private void updateDepth(double viewerX, double viewerY, double viewerZ, Vec3d view) {
-            double dx = centerX - viewerX;
-            double dy = centerY - viewerY;
-            double dz = centerZ - viewerZ;
-            depth = dx * view.x + dy * view.y + dz * view.z;
-        }
-
-        private void updateBlockOrder(double viewerX, double viewerY, double viewerZ, Vec3d view) {
-            renderOrder.clear();
-            for (TrackedOre ore : ores) {
-                if (!ore.pendingRemoval) {
-                    renderOrder.add(ore);
+            BlockRendererDispatcher dispatcher = minecraft.getBlockRendererDispatcher();
+            BlockRenderLayer previous = MinecraftForgeClient.getRenderLayer();
+            try {
+                for (BlockRenderLayer layer : BlockRenderLayer.values()) {
+                    ForgeHooksClient.setRenderLayer(layer);
+                    layerScratch.clear();
+                    for (TrackedOre ore : ores) {
+                        EnumBlockRenderType type = ore.state.getRenderType();
+                        if (type != EnumBlockRenderType.INVISIBLE && type != EnumBlockRenderType.ENTITYBLOCK_ANIMATED
+                                && ore.state.getBlock().canRenderInLayer(ore.state, layer)) {
+                            appendBlock(dispatcher, world, ore);
+                        }
+                    }
+                    layerScratch.flip();
+                    if (!layerScratch.hasRemaining()) {
+                        continue;
+                    }
+                    if (layer == BlockRenderLayer.TRANSLUCENT) {
+                        translucent = new byte[layerScratch.remaining()];
+                        layerScratch.get(translucent);
+                    } else {
+                        VertexBuffer vbo = new VertexBuffer(DefaultVertexFormats.BLOCK);
+                        vbo.bufferData(layerScratch);
+                        buffers.put(layer, vbo);
+                    }
                 }
+            } finally {
+                ForgeHooksClient.setRenderLayer(previous);
             }
-            // Depth testing is disabled against the world for xray visibility, so opaque
-            // blocks in one batch must be painted back-to-front explicitly.
-            renderOrder.sort(Comparator.comparingDouble((TrackedOre ore) -> {
-                double dx = ore.x + 0.5D - viewerX;
-                double dy = ore.y + 0.5D - viewerY;
-                double dz = ore.z + 0.5D - viewerZ;
-                return dx * view.x + dy * view.y + dz * view.z;
-            }).reversed());
         }
 
-        private void removePending() {
-            Iterator<TrackedOre> iterator = ores.iterator();
-            boolean removed = false;
-            while (iterator.hasNext()) {
-                TrackedOre ore = iterator.next();
-                if (ore.pendingRemoval) {
-                    oreBlocks.remove(ore.x, ore.y, ore.z);
-                    iterator.remove();
-                    removed = true;
-                    markNeighborGroupsDirty(ore.x, ore.y, ore.z);
-                }
-            }
-            if (removed) {
-                updateCenter();
-            }
+        private boolean hasGeometry() {
+            return !buffers.isEmpty() || translucent != null || !tiles.isEmpty();
         }
 
         private void delete() {
-            deleteBuffers();
-        }
-
-        private void deleteBuffers() {
-            for (EnumMap<BlockRenderLayer, VertexBuffer> buffers : blockBuffers.values()) {
-                for (VertexBuffer buffer : buffers.values()) {
-                    try {
-                        buffer.deleteGlBuffers();
-                    } catch (RuntimeException ignored) {
-                    }
-                }
+            for (VertexBuffer buffer : buffers.values()) {
+                buffer.deleteGlBuffers();
             }
-            blockBuffers.clear();
-            renderOrder.clear();
+            buffers.clear();
+            tiles.clear();
+            translucent = null;
         }
 
-        private boolean hasRenderableGeometry() {
-            return renderedCount > 0 && (!blockBuffers.isEmpty() || hasTileEntityOverlay());
-        }
-
-        private boolean requiresDepthResolvedOverlay() {
-            return depthResolvedOverlay;
-        }
-
-        private boolean setActive(boolean active) {
-            if (this.active == active) {
-                return active;
-            }
-            this.active = active;
-            if (active) {
+        private boolean setActive(boolean next) {
+            if (active != next) {
+                active = next;
                 dirty = true;
-            } else {
-                deleteBuffers();
-                renderedCount = 0;
-                depthResolvedOverlay = false;
-                urgentDirty = false;
+                if (!next) {
+                    delete();
+                }
             }
             return active;
-        }
-
-        private boolean findDepthResolvedOverlay(Minecraft minecraft) {
-            for (TrackedOre ore : ores) {
-                if (ore.pendingRemoval) {
-                    continue;
-                }
-                if (hasTrackedNeighbor(ore)) {
-                    return true;
-                }
-                IBakedModel model = minecraft.getBlockRendererDispatcher().getModelForState(ore.state);
-                if (usesTileEntityRenderer(overlayBlockAccess.world, ore.pos, ore.state, model)
-                        || ProspectorXrayRenderer.this.requiresDepthResolvedOverlay(ore.state, model, ore.pos)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private boolean hasTrackedNeighbor(TrackedOre ore) {
-            for (EnumFacing facing : EnumFacing.values()) {
-                TrackedOre neighbor = oreBlocks.get(
-                        ore.x + facing.getXOffset(),
-                        ore.y + facing.getYOffset(),
-                        ore.z + facing.getZOffset());
-                if (neighbor != null && !neighbor.pendingRemoval) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private boolean hasTileEntityOverlay() {
-            for (TrackedOre ore : ores) {
-                if (!ore.pendingRemoval && usesTileEntityRenderer(overlayBlockAccess.world, ore.pos, ore.state, Minecraft.getMinecraft().getBlockRendererDispatcher().getModelForState(ore.state))) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private void renderLayer(BlockRenderLayer layer) {
-            for (TrackedOre ore : renderOrder) {
-                EnumMap<BlockRenderLayer, VertexBuffer> buffers = blockBuffers.get(ore);
-                if (buffers == null) {
-                    continue;
-                }
-                VertexBuffer buffer = buffers.get(layer);
-                if (buffer != null) {
-                    drawBlockVbo(buffer);
-                }
-            }
-        }
-
-        private boolean renderTileEntityMasks(BufferBuilder buffer) {
-            boolean rendered = false;
-            for (TrackedOre ore : ores) {
-                if (ore.pendingRemoval || !usesTileEntityRenderer(overlayBlockAccess.world, ore.pos, ore.state, Minecraft.getMinecraft().getBlockRendererDispatcher().getModelForState(ore.state))) {
-                    continue;
-                }
-                putFilledBox(buffer, ore.bounds);
-                rendered = true;
-            }
-            return rendered;
-        }
-
-        private void renderTileEntities(World world, float partialTicks, boolean depthPass) {
-            for (TrackedOre ore : renderOrder) {
-                if (ore.pendingRemoval || !usesTileEntityRenderer(world, ore.pos, ore.state, Minecraft.getMinecraft().getBlockRendererDispatcher().getModelForState(ore.state))) {
-                    continue;
-                }
-                TileEntity tileEntity = world.getTileEntity(ore.pos);
-                if (tileEntity == null) {
-                    continue;
-                }
-                if (depthPass) {
-                    prepareTileEntityDepthState();
-                } else {
-                    prepareXRayState();
-                }
-                try {
-                    TileEntityRendererDispatcher.instance.render(tileEntity, ore.x, ore.y, ore.z, partialTicks, -1, 1.0F);
-                } catch (RuntimeException ignored) {
-                    // Keep one broken TESR from breaking the overlay pass for every other block.
-                }
-            }
         }
     }
 
@@ -1924,7 +1448,7 @@ public enum ProspectorXrayRenderer {
         private final AxisAlignedBB bounds;
         private IBlockState state;
         private Set<String> oreNames;
-        private boolean pendingRemoval;
+        private TileEntity bakedTile;
 
         private TrackedOre(int x, int y, int z, IBlockState state, Set<String> oreNames) {
             this.x = x;
@@ -1939,7 +1463,6 @@ public enum ProspectorXrayRenderer {
         private void update(IBlockState state, Set<String> oreNames) {
             this.state = state;
             this.oreNames = new LinkedHashSet<>(oreNames);
-            this.pendingRemoval = false;
         }
 
         @Override
