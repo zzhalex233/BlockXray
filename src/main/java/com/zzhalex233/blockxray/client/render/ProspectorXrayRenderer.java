@@ -63,6 +63,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.nio.ByteBuffer;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -87,6 +88,7 @@ public enum ProspectorXrayRenderer {
     private static final int BLOCK_VERTEX_UV_OFFSET = 16;
     private static final int BLOCK_VERTEX_LIGHTMAP_OFFSET = 24;
     private static final int FULL_BRIGHT = 0x00F000F0;
+    private static final float OVERLAY_SHADOW_STRENGTH = 0.12F;
     private static final float XRAY_DEPTH_OFFSET_FACTOR = 2.0F;
     private static final float XRAY_DEPTH_OFFSET_UNITS = 4.0F;
     private static final long SNAPSHOT_TIME_BUDGET_NANOS = 1_000_000L;
@@ -510,6 +512,7 @@ public enum ProspectorXrayRenderer {
         for (RenderGroup group : renderGroups.values()) {
             if (group.active && !group.dirty && group.hasRenderableGeometry() && camera.isBoundingBoxInFrustum(group.bounds)) {
                 group.updateDepth(viewerX, viewerY, viewerZ, view);
+                group.updateBlockOrder(viewerX, viewerY, viewerZ, view);
                 visibleGroups.add(group);
             }
         }
@@ -820,9 +823,22 @@ public enum ProspectorXrayRenderer {
         }
 
         buffer.finishDrawing();
+        ByteBuffer vertexData = buffer.getByteBuffer();
+        strengthenOverlayShading(vertexData, buffer.getVertexCount());
         VertexBuffer vbo = new VertexBuffer(DefaultVertexFormats.BLOCK);
-        vbo.bufferData(buffer.getByteBuffer());
+        vbo.bufferData(vertexData);
         return vbo;
+    }
+
+    private static void strengthenOverlayShading(ByteBuffer vertexData, int vertexCount) {
+        for (int vertex = 0; vertex < vertexCount; vertex++) {
+            int colorOffset = vertex * BLOCK_VERTEX_STRIDE + BLOCK_VERTEX_COLOR_OFFSET;
+            for (int channel = 0; channel < 3; channel++) {
+                int color = vertexData.get(colorOffset + channel) & 0xFF;
+                int shadowed = Math.round(color - (255.0F - color) * OVERLAY_SHADOW_STRENGTH);
+                vertexData.put(colorOffset + channel, (byte) MathHelper.clamp(shadowed, 0, 255));
+            }
+        }
     }
 
     private void renderOverlayModel(BlockRendererDispatcher dispatcher, IBakedModel model, IBlockState renderState, IBlockState modelState, BlockPos pos, BufferBuilder buffer) {
@@ -1661,7 +1677,8 @@ public enum ProspectorXrayRenderer {
     private final class RenderGroup {
         private final long key;
         private final List<TrackedOre> ores = new ArrayList<>();
-        private final EnumMap<BlockRenderLayer, VertexBuffer> layerBuffers = new EnumMap<>(BlockRenderLayer.class);
+        private final List<TrackedOre> renderOrder = new ArrayList<>();
+        private final Map<TrackedOre, EnumMap<BlockRenderLayer, VertexBuffer>> blockBuffers = new HashMap<>();
         private AxisAlignedBB bounds = new AxisAlignedBB(0.0D, 0.0D, 0.0D, 0.0D, 0.0D, 0.0D);
         private double centerX;
         private double centerY;
@@ -1696,7 +1713,14 @@ public enum ProspectorXrayRenderer {
 
         private void rebuild(Minecraft minecraft, World world) {
             deleteBuffers();
-            renderedCount = compileOreBlockGeometry(minecraft, world, ores, layerBuffers);
+            renderedCount = 0;
+            for (TrackedOre ore : ores) {
+                EnumMap<BlockRenderLayer, VertexBuffer> buffers = new EnumMap<>(BlockRenderLayer.class);
+                renderedCount += compileOreBlockGeometry(minecraft, world, Collections.singleton(ore), buffers);
+                if (!buffers.isEmpty()) {
+                    blockBuffers.put(ore, buffers);
+                }
+            }
             depthResolvedOverlay = findDepthResolvedOverlay(minecraft);
             dirty = false;
             removePending();
@@ -1730,6 +1754,23 @@ public enum ProspectorXrayRenderer {
             depth = dx * view.x + dy * view.y + dz * view.z;
         }
 
+        private void updateBlockOrder(double viewerX, double viewerY, double viewerZ, Vec3d view) {
+            renderOrder.clear();
+            for (TrackedOre ore : ores) {
+                if (!ore.pendingRemoval) {
+                    renderOrder.add(ore);
+                }
+            }
+            // Depth testing is disabled against the world for xray visibility, so opaque
+            // blocks in one batch must be painted back-to-front explicitly.
+            renderOrder.sort(Comparator.comparingDouble((TrackedOre ore) -> {
+                double dx = ore.x + 0.5D - viewerX;
+                double dy = ore.y + 0.5D - viewerY;
+                double dz = ore.z + 0.5D - viewerZ;
+                return dx * view.x + dy * view.y + dz * view.z;
+            }).reversed());
+        }
+
         private void removePending() {
             Iterator<TrackedOre> iterator = ores.iterator();
             boolean removed = false;
@@ -1752,17 +1793,20 @@ public enum ProspectorXrayRenderer {
         }
 
         private void deleteBuffers() {
-            for (VertexBuffer buffer : layerBuffers.values()) {
-                try {
-                    buffer.deleteGlBuffers();
-                } catch (RuntimeException ignored) {
+            for (EnumMap<BlockRenderLayer, VertexBuffer> buffers : blockBuffers.values()) {
+                for (VertexBuffer buffer : buffers.values()) {
+                    try {
+                        buffer.deleteGlBuffers();
+                    } catch (RuntimeException ignored) {
+                    }
                 }
             }
-            layerBuffers.clear();
+            blockBuffers.clear();
+            renderOrder.clear();
         }
 
         private boolean hasRenderableGeometry() {
-            return renderedCount > 0 && (!layerBuffers.isEmpty() || hasTileEntityOverlay());
+            return renderedCount > 0 && (!blockBuffers.isEmpty() || hasTileEntityOverlay());
         }
 
         private boolean requiresDepthResolvedOverlay() {
@@ -1825,9 +1869,15 @@ public enum ProspectorXrayRenderer {
         }
 
         private void renderLayer(BlockRenderLayer layer) {
-            VertexBuffer buffer = layerBuffers.get(layer);
-            if (buffer != null) {
-                drawBlockVbo(buffer);
+            for (TrackedOre ore : renderOrder) {
+                EnumMap<BlockRenderLayer, VertexBuffer> buffers = blockBuffers.get(ore);
+                if (buffers == null) {
+                    continue;
+                }
+                VertexBuffer buffer = buffers.get(layer);
+                if (buffer != null) {
+                    drawBlockVbo(buffer);
+                }
             }
         }
 
@@ -1844,7 +1894,7 @@ public enum ProspectorXrayRenderer {
         }
 
         private void renderTileEntities(World world, float partialTicks, boolean depthPass) {
-            for (TrackedOre ore : ores) {
+            for (TrackedOre ore : renderOrder) {
                 if (ore.pendingRemoval || !usesTileEntityRenderer(world, ore.pos, ore.state, Minecraft.getMinecraft().getBlockRendererDispatcher().getModelForState(ore.state))) {
                     continue;
                 }
